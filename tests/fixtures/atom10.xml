@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Atom Example</title>
+  <subtitle>The subtitle</subtitle>
+  <link href="https://example.org/" rel="alternate"/>
+  <link href="https://example.org/feed.xml" rel="self"/>
+  <updated>2026-01-01T00:00:00Z</updated>
+  <author><name>Jane Doe</name><email>jane@example.org</email></author>
+  <id>urn:uuid:feed-1</id>
+  <entry>
+    <title>First entry</title>
+    <link href="https://example.org/entry1" rel="alternate"/>
+    <link href="https://example.org/entry1.mp3" rel="enclosure" type="audio/mpeg" length="123"/>
+    <id>urn:uuid:entry-1</id>
+    <published>2026-01-01T09:00:00Z</published>
+    <updated>2026-01-02T09:00:00Z</updated>
+    <summary>Short summary</summary>
+    <content type="html">&lt;p&gt;Full content&lt;/p&gt;</content>
+    <category term="tech"/>
+    <category term="php" label="PHP"/>
+    <author><name>Johnny Author</name></author>
+  </entry>
+  <entry>
+    <title>Second entry</title>
+    <link href="https://example.org/entry2"/>
+    <id>urn:uuid:entry-2</id>
+    <updated>2026-01-03T09:00:00Z</updated>
+    <summary>Only summary</summary>
+  </entry>
+</feed>

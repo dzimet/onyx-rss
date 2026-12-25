@@ -22,45 +22,34 @@ use Onyx\Rss\Exception\CacheException;
 use Onyx\Rss\Exception\FetchException;
 use Onyx\Rss\Exception\InvalidItemException;
 use Onyx\Rss\Exception\ParseException;
+use Onyx\Rss\Exception\UnsupportedFormatException;
+use Onyx\Rss\Handler\AtomHandler;
+use Onyx\Rss\Handler\HandlerInterface;
+use Onyx\Rss\Handler\RdfHandler;
+use Onyx\Rss\Handler\RssHandler;
 use RuntimeException;
+use ValueError;
 
 /**
- * Lightweight, SAX-based parser for RSS 0.9x and 2.0 feeds.
+ * Parser for RSS 0.9x/2.0, RSS 1.0 (RDF) and Atom feeds.
  *
  * Feeds are fetched over HTTP(S) with cURL or read from the local filesystem,
- * parsed into channel metadata, items, image, textinput and namespace data,
- * and optionally cached to disk as a single JSON file.
+ * parsed into feed metadata and items, and optionally cached to disk as a
+ * single JSON file. Expired caches are refreshed with conditional GETs
+ * (ETag / Last-Modified), so unchanged feeds cost a 304 instead of a full
+ * transfer.
+ *
+ * Data shapes: plain strings for leaf elements; leaves that carry attributes
+ * become ['value' => ?, '@attributes' => [...]]; repeated sibling elements
+ * become lists. Items additionally get normalized keys (id, link,
+ * description, author, date, categories) where derivable.
  *
  * Errors are reported by throwing exceptions implementing
  * {@see \Onyx\Rss\Exception\ExceptionInterface}.
  */
 final class Parser
 {
-    public const VERSION = '2.0.0';
-
-    /** Channel (feed) metadata. */
-    public const DATA_META = 'meta';
-
-    /** Feed items as a list of associative arrays. */
-    public const DATA_ITEMS = 'items';
-
-    /** Channel image, if present. */
-    public const DATA_IMAGE = 'image';
-
-    /** Channel textinput, if present. */
-    public const DATA_TEXT_INPUT = 'textinput';
-
-    /** XML namespace declarations found while parsing. */
-    public const DATA_NAMESPACES = 'namespaces';
-
-    /** Age of the cache used for the last parse, in minutes. */
-    public const DATA_CACHE_AGE = 'cache_age';
-
-    /** Return data as associative arrays (default). */
-    public const FETCH_ASSOC = 1;
-
-    /** Return data as objects. */
-    public const FETCH_OBJECT = 2;
+    public const VERSION = '3.0.0';
 
     /** Default cache expiry, in minutes. */
     public const DEFAULT_EXPIRY_MINUTES = 180;
@@ -69,32 +58,63 @@ final class Parser
     private const HTTP_CONNECT_TIMEOUT_SECONDS = 10;
     private const MAX_REDIRECTS = 5;
 
+    /** Directory in which cache files are stored. */
+    public string $cachePath;
+
+    /** Default cache lifetime, in minutes. */
+    public int $expiryMinutes = self::DEFAULT_EXPIRY_MINUTES {
+        set (int $minutes) {
+            if ($minutes < 0) {
+                throw new ValueError('Expiry minutes must not be negative.');
+            }
+
+            $this->expiryMinutes = $minutes;
+        }
+    }
+
+    /** Whether getData() returns associative arrays or objects. */
+    public FetchMode $fetchMode = FetchMode::Assoc;
+
+    /** Number of parsed items/entries. */
+    public int $numItems {
+        get {
+            return isset($this->data['items']) ? count($this->data['items']) : 0;
+        }
+    }
+
+    /** Minutes elapsed since the feed content was last actually fetched. */
+    public int $cacheAge {
+        get {
+            return $this->fetchedAt === 0 ? 0 : (int) ceil((time() - $this->fetchedAt) / 60);
+        }
+    }
+
+    /** Raw, unparsed feed content from the last parse. */
+    public private(set) string $rawData = '';
+
+    /** Feed format detected by the last parse, if any. */
+    public private(set) ?FeedFormat $format = null;
+
+    /** Feed version reported by the format (e.g. "2.0", "1.0", "0.3"). */
+    public private(set) ?string $formatVersion = null;
+
     private ?\XMLParser $parser = null;
+
+    private ?HandlerInterface $handler = null;
 
     /**
      * @var array<string, mixed>
      */
     private array $data = [];
 
-    private string $rawData = '';
-
-    private string $cachePath;
-
-    private int $expiryMinutes = self::DEFAULT_EXPIRY_MINUTES;
-
-    private int $cacheAge = 0;
-
-    private int $fetchMode = self::FETCH_ASSOC;
-
-    private string $currentTag = '';
-
-    private string $section = '';
-
-    private int $itemIndex = 0;
+    private int $fetchedAt = 0;
 
     private int $outputIndex = -1;
 
-    private bool $insideTag = true;
+    /**
+     * @var array<string, string>
+     */
+    private array $validators = [];
 
     public function __construct(
         private readonly ?string $sourceEncoding = null,
@@ -106,14 +126,15 @@ final class Parser
     /**
      * Fetch, parse and (optionally) cache a feed.
      *
-     * @param string   $uri           HTTP(S) URL or local path of the feed.
-     * @param string|null $cache      Cache file name (basename only); null disables caching.
-     * @param int|null $expiryMinutes Cache lifetime in minutes; null uses the default.
+     * @param string    $uri           HTTP(S) URL or local path of the feed.
+     * @param string|null $cache       Cache file name (basename only); null disables caching.
+     * @param int|null  $expiryMinutes Cache lifetime in minutes; null uses $expiryMinutes.
      *
-     * @throws FetchException     If the feed could not be fetched.
-     * @throws ParseException     If the feed is not well-formed XML.
-     * @throws CacheException     If a cache file could not be read or written.
-     * @throws InvalidArgumentException If an encoding is not supported.
+     * @throws FetchException             If the feed could not be fetched.
+     * @throws ParseException             If the feed is not well-formed XML.
+     * @throws UnsupportedFormatException If the document is not a recognized feed format.
+     * @throws CacheException             If a cache file could not be read or written.
+     * @throws InvalidArgumentException   If an encoding is not supported.
      */
     public function parse(string $uri, ?string $cache = null, ?int $expiryMinutes = null): void
     {
@@ -124,64 +145,61 @@ final class Parser
             ? rtrim($this->cachePath, '/\\') . DIRECTORY_SEPARATOR . basename($cache)
             : null;
 
-        if (
-            $cacheFile === null
-            || !is_readable($cacheFile)
-            || $this->cacheNeedsUpdating($uri, $cacheFile, $expiryMinutes)
-        ) {
-            $this->rawData = $this->fetch($uri);
+        $hasCache = $cacheFile !== null && is_readable($cacheFile);
 
-            if (!xml_parse($this->parser, $this->rawData, true)) {
-                throw new ParseException(sprintf(
-                    'XML error in "%s": %s (at line %d)',
-                    $uri,
-                    xml_error_string(xml_get_error_code($this->parser)),
-                    xml_get_current_line_number($this->parser)
-                ));
-            }
-
-            $this->cacheAge = 0;
-
-            if ($cacheFile !== null) {
-                $this->writeCache($cacheFile);
-            }
-        } else {
+        if ($hasCache && !$this->cacheNeedsUpdating($uri, $cacheFile, $expiryMinutes)) {
             $this->readCache($cacheFile);
+
+            return;
+        }
+
+        $validators = $hasCache ? $this->peekValidators($cacheFile) : null;
+        $fetched = $this->fetch($uri, $validators);
+
+        if ($fetched === null) {
+            if ($cacheFile === null) {
+                throw new FetchException('Conditional GET returned 304 but no cache file was requested.');
+            }
+
+            $this->readCache($cacheFile);
+            clearstatcache(true, $cacheFile);
+            touch($cacheFile);
+
+            return;
+        }
+
+        $this->rawData = $fetched['body'];
+        $this->validators = $fetched['validators'];
+
+        if (!xml_parse($this->parser, $this->rawData, true)) {
+            throw new ParseException(sprintf(
+                'XML error in "%s": %s (at line %d)',
+                $uri,
+                xml_error_string(xml_get_error_code($this->parser)),
+                xml_get_current_line_number($this->parser)
+            ));
+        }
+
+        $this->data = $this->handler->result();
+        $this->fetchedAt = time();
+
+        if ($cacheFile !== null) {
+            $this->writeCache($cacheFile);
         }
     }
 
     /**
-     * Return parsed data of the requested type.
-     *
-     * @param string $type One of the DATA_* constants.
-     *
-     * @return mixed Array/object for the requested section, the cache age in
-     *               minutes for DATA_CACHE_AGE, or null when not available.
+     * Return parsed data of the requested type, or null when not available.
      */
-    public function getData(string $type): mixed
+    public function getData(DataKey $key): mixed
     {
-        return match ($type) {
-            self::DATA_META => $this->section('channel'),
-            self::DATA_IMAGE => $this->section('image'),
-            self::DATA_TEXT_INPUT => $this->section('textinput'),
-            self::DATA_NAMESPACES => $this->section('namespaces'),
-            self::DATA_ITEMS => $this->items(),
-            self::DATA_CACHE_AGE => $this->cacheAge,
-            default => null,
+        return match ($key) {
+            DataKey::Meta => $this->section('channel'),
+            DataKey::Image => $this->section('image'),
+            DataKey::TextInput => $this->section('textinput'),
+            DataKey::Namespaces => $this->section('namespaces'),
+            DataKey::Items => $this->items(),
         };
-    }
-
-    /**
-     * Return the raw, unparsed feed content from the last parse.
-     */
-    public function getRawData(): string
-    {
-        return $this->rawData;
-    }
-
-    public function numItems(): int
-    {
-        return isset($this->data['items']) ? count($this->data['items']) : 0;
     }
 
     /**
@@ -195,7 +213,7 @@ final class Parser
             return null;
         }
 
-        return $this->convertItem($this->data['items'][$this->outputIndex]);
+        return $this->convert($this->data['items'][$this->outputIndex]);
     }
 
     /**
@@ -209,143 +227,75 @@ final class Parser
             throw new InvalidItemException(sprintf('No item exists at index %d.', $index));
         }
 
-        return $this->convertItem($this->data['items'][$index]);
-    }
-
-    /**
-     * Directory in which cache files are stored. Defaults to sys_get_temp_dir().
-     */
-    public function setCachePath(string $path): self
-    {
-        $this->cachePath = $path;
-
-        return $this;
-    }
-
-    public function getCachePath(): string
-    {
-        return $this->cachePath;
-    }
-
-    /**
-     * Default cache lifetime, in minutes.
-     */
-    public function setExpiryTime(int $minutes): self
-    {
-        $this->expiryMinutes = $minutes;
-
-        return $this;
-    }
-
-    public function getExpiryTime(): int
-    {
-        return $this->expiryMinutes;
-    }
-
-    /**
-     * @param int $mode FETCH_ASSOC or FETCH_OBJECT.
-     *
-     * @throws InvalidArgumentException On any other value.
-     */
-    public function setFetchMode(int $mode): self
-    {
-        if (!in_array($mode, [self::FETCH_ASSOC, self::FETCH_OBJECT], true)) {
-            throw new InvalidArgumentException(sprintf('Invalid fetch mode "%d".', $mode));
-        }
-
-        $this->fetchMode = $mode;
-
-        return $this;
-    }
-
-    public function getFetchMode(): int
-    {
-        return $this->fetchMode;
-    }
-
-    /**
-     * Age of the cache used by the most recent parse, in minutes.
-     */
-    public function cacheAge(): int
-    {
-        return $this->cacheAge;
+        return $this->convert($this->data['items'][$index]);
     }
 
     private function tagOpen(\XMLParser $parser, string $tag, array $attrs): void
     {
-        $this->insideTag = false;
-        $this->currentTag = $tag;
-        $lowerTag = strtolower($tag);
-
-        switch ($lowerTag) {
-            case 'channel':
-                $this->section = 'channel';
-                break;
-            case 'item':
-                if ($this->section === 'channel' || $this->section === '') {
-                    $this->itemIndex++;
-                    $this->section = 'item';
-                }
-                break;
-            case 'image':
-            case 'textinput':
-                if ($this->section === 'channel' || $this->section === '') {
-                    $this->section = $lowerTag;
-                }
-                break;
+        if ($this->handler === null) {
+            $this->handler = $this->createHandler($tag, $attrs);
         }
 
-        foreach ($attrs as $name => $value) {
-            if (stripos($name, 'xmlns') !== false) {
-                $this->data['namespaces'][$name] = $value;
-            }
-        }
+        $this->handler->tagOpen($tag, $attrs);
     }
 
     private function tagClose(\XMLParser $parser, string $tag): void
     {
-        $this->insideTag = true;
-        $lowerTag = strtolower($tag);
-
-        switch ($lowerTag) {
-            case 'channel':
-                if ($this->section === 'channel') {
-                    $this->section = '';
-                }
-                break;
-            case 'item':
-            case 'image':
-            case 'textinput':
-                if ($this->section === $lowerTag) {
-                    $this->section = 'channel';
-                }
-                break;
-        }
+        $this->handler?->tagClose($tag);
     }
 
     private function cdata(\XMLParser $parser, string $data): void
     {
-        if ($this->insideTag || $this->section === '') {
-            return;
-        }
+        $this->handler?->cdata($data);
+    }
 
-        if ($this->section === 'item') {
-            $index = $this->itemIndex - 1;
+    /**
+     * @param array<string, string> $rootAttrs
+     */
+    private function createHandler(string $rootTag, array $rootAttrs): HandlerInterface
+    {
+        return match (strtolower($rootTag)) {
+            'rss' => $this->startRss($rootAttrs),
+            'feed' => $this->startAtom($rootAttrs),
+            'rdf:rdf' => $this->startRdf(),
+            default => throw new UnsupportedFormatException(sprintf(
+                'Root element <%s> is not a recognized feed format (RSS 2.0/0.9x, RSS 1.0/RDF or Atom).',
+                $rootTag
+            )),
+        };
+    }
 
-            if (!isset($this->data['items'][$index][$this->currentTag])) {
-                $this->data['items'][$index][$this->currentTag] = $data;
-            } else {
-                $this->data['items'][$index][$this->currentTag] .= $data;
-            }
+    /**
+     * @param array<string, string> $attrs
+     */
+    private function startRss(array $attrs): RssHandler
+    {
+        $this->format = FeedFormat::Rss;
+        $this->formatVersion = isset($attrs['version']) ? (string) $attrs['version'] : null;
 
-            return;
-        }
+        return new RssHandler();
+    }
 
-        if (!isset($this->data[$this->section][$this->currentTag])) {
-            $this->data[$this->section][$this->currentTag] = $data;
-        } else {
-            $this->data[$this->section][$this->currentTag] .= $data;
-        }
+    /**
+     * @param array<string, string> $attrs
+     */
+    private function startAtom(array $attrs): AtomHandler
+    {
+        $namespace = (string) ($attrs['xmlns'] ?? '');
+        $version = $namespace === 'http://purl.org/atom/ns#' || ($attrs['version'] ?? null) === '0.3' ? '0.3' : '1.0';
+
+        $this->format = FeedFormat::Atom;
+        $this->formatVersion = $version;
+
+        return new AtomHandler();
+    }
+
+    private function startRdf(): RdfHandler
+    {
+        $this->format = FeedFormat::Rdf;
+        $this->formatVersion = '1.0';
+
+        return new RdfHandler();
     }
 
     private function initParser(): void
@@ -362,7 +312,7 @@ final class Parser
         if ($this->sourceEncoding !== null) {
             try {
                 $parser = @xml_parser_create($this->sourceEncoding);
-            } catch (\ValueError $exception) {
+            } catch (ValueError $exception) {
                 throw new InvalidArgumentException(
                     sprintf('Unsupported source encoding "%s".', $this->sourceEncoding),
                     0,
@@ -386,7 +336,7 @@ final class Parser
                     XML_OPTION_TARGET_ENCODING,
                     $this->targetEncoding
                 );
-            } catch (\ValueError $exception) {
+            } catch (ValueError $exception) {
                 xml_parser_free($parser);
 
                 throw new InvalidArgumentException(
@@ -429,21 +379,26 @@ final class Parser
     {
         $this->rawData = '';
         $this->data = [];
-        $this->cacheAge = 0;
-        $this->currentTag = '';
-        $this->section = '';
-        $this->itemIndex = 0;
+        $this->fetchedAt = 0;
         $this->outputIndex = -1;
-        $this->insideTag = true;
+        $this->validators = [];
+        $this->format = null;
+        $this->formatVersion = null;
+        $this->handler = null;
     }
 
     /**
-     * Fetch feed contents via cURL (http/https) or the filesystem.
+     * Fetch feed contents via cURL (http/https) or the filesystem. Returns
+     * null when a conditional GET gets a 304 Not Modified.
+     *
+     * @param array<string, string>|null $validators Validators to revalidate with.
+     *
+     * @return array{body: string, validators: array<string, string>}|null
      */
-    private function fetch(string $uri): string
+    private function fetch(string $uri, ?array $validators = null): ?array
     {
         if ($this->isRemote($uri)) {
-            return $this->httpRequest($uri, false);
+            return $this->httpRequest($uri, $validators);
         }
 
         $data = @file_get_contents($uri);
@@ -452,14 +407,15 @@ final class Parser
             throw new FetchException(sprintf('Could not read "%s". Check the path and permissions.', $uri));
         }
 
-        return $data;
+        return ['body' => $data, 'validators' => []];
     }
 
     /**
-     * Perform an HTTP(S) request. When $headOnly is true the response body is
-     * discarded and the raw response headers are returned instead.
+     * @param array<string, string>|null $validators
+     *
+     * @return array{body: string, validators: array<string, string>}|null
      */
-    private function httpRequest(string $uri, bool $headOnly): string
+    private function httpRequest(string $uri, ?array $validators): ?array
     {
         $ch = curl_init($uri);
 
@@ -467,7 +423,9 @@ final class Parser
             throw new FetchException(sprintf('Could not initialize cURL for "%s".', $uri));
         }
 
-        curl_setopt_array($ch, [
+        $responseHeaders = [];
+
+        $options = [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_FOLLOWLOCATION => true,
             CURLOPT_MAXREDIRS => self::MAX_REDIRECTS,
@@ -476,52 +434,75 @@ final class Parser
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_ENCODING => '',
-            CURLOPT_HEADER => $headOnly,
-            CURLOPT_NOBODY => $headOnly,
             CURLOPT_USERAGENT => 'onyx-rss/' . self::VERSION,
-        ]);
+        ];
 
-        $result = curl_exec($ch);
+        if ($validators !== null && $validators !== []) {
+            $requestHeaders = [];
+
+            if (isset($validators['etag'])) {
+                $requestHeaders[] = 'If-None-Match: ' . $validators['etag'];
+            }
+
+            if (isset($validators['last_modified'])) {
+                $requestHeaders[] = 'If-Modified-Since: ' . $validators['last_modified'];
+            }
+
+            if ($requestHeaders !== []) {
+                $options[CURLOPT_HTTPHEADER] = $requestHeaders;
+            }
+        }
+
+        $options[CURLOPT_HEADERFUNCTION] =
+            static function (\CurlHandle $ch, string $line) use (&$responseHeaders): int {
+                $responseHeaders[] = $line;
+
+                return strlen($line);
+            };
+
+        curl_setopt_array($ch, $options);
+
+        $body = curl_exec($ch);
         $errno = curl_errno($ch);
         $error = curl_error($ch);
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         curl_close($ch);
 
-        if ($errno !== 0 || !is_string($result)) {
+        if ($errno !== 0 || !is_string($body)) {
             throw new FetchException(sprintf('Could not fetch "%s": %s', $uri, $error));
         }
 
-        if (!$headOnly && $status >= 400) {
+        if ($status === 304) {
+            return null;
+        }
+
+        if ($status >= 400) {
             throw new FetchException(sprintf('Fetching "%s" failed with HTTP status %d.', $uri, $status));
         }
 
-        return $result;
+        return ['body' => $body, 'validators' => $this->extractValidators($responseHeaders)];
     }
 
     /**
-     * Last-Modified timestamp of a remote URI, or 0 when unavailable.
+     * @param list<string> $headers
+     *
+     * @return array<string, string>
      */
-    private function remoteModTime(string $uri): int
+    private function extractValidators(array $headers): array
     {
-        try {
-            $headers = $this->httpRequest($uri, true);
-        } catch (FetchException) {
-            return 0;
-        }
+        $validators = [];
 
-        $modTime = 0;
+        foreach ($headers as $line) {
+            $lower = strtolower($line);
 
-        foreach (preg_split('/\r\n|\r|\n/', $headers) as $line) {
-            if (stripos($line, 'last-modified:') === 0) {
-                $timestamp = strtotime(trim(substr($line, 14)));
-
-                if ($timestamp !== false) {
-                    $modTime = $timestamp;
-                }
+            if (str_starts_with($lower, 'etag:')) {
+                $validators['etag'] = trim(substr($line, 5));
+            } elseif (str_starts_with($lower, 'last-modified:')) {
+                $validators['last_modified'] = trim(substr($line, 14));
             }
         }
 
-        return $modTime;
+        return $validators;
     }
 
     private function isRemote(string $uri): bool
@@ -532,13 +513,40 @@ final class Parser
     private function cacheNeedsUpdating(string $uri, string $cacheFile, ?int $expiryMinutes): bool
     {
         $cacheMod = (int) @filemtime($cacheFile);
-        $uriMod = $this->isRemote($uri)
-            ? $this->remoteModTime($uri)
-            : (int) (@filemtime($uri) ?: 0);
+        $uriMod = $this->isRemote($uri) ? 0 : (int) (@filemtime($uri) ?: 0);
 
         $expiry = $expiryMinutes ?? $this->expiryMinutes;
 
         return (int) ceil((time() - $cacheMod) / 60) >= $expiry || $uriMod >= $cacheMod;
+    }
+
+    /**
+     * Silently peek at cached validators (for conditional GETs). Null when
+     * the cache cannot be used as a validator source.
+     *
+     * @return array<string, string>|null
+     */
+    private function peekValidators(string $cacheFile): ?array
+    {
+        $json = @file_get_contents($cacheFile);
+
+        if ($json === false) {
+            return null;
+        }
+
+        try {
+            $payload = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return null;
+        }
+
+        if (!is_array($payload)) {
+            return null;
+        }
+
+        $validators = $payload['validators'] ?? [];
+
+        return is_array($validators) ? array_filter($validators, 'is_string') : [];
     }
 
     private function readCache(string $cacheFile): void
@@ -571,17 +579,29 @@ final class Parser
 
         $this->data = $payload['data'];
         $this->rawData = $payload['raw'];
-        $this->cacheAge = (int) ceil((time() - (int) filemtime($cacheFile)) / 60);
+        $this->validators = isset($payload['validators']) && is_array($payload['validators'])
+            ? array_filter($payload['validators'], 'is_string')
+            : [];
+        $this->fetchedAt = isset($payload['fetched_at']) ? (int) $payload['fetched_at'] : (int) filemtime($cacheFile);
+
+        $format = $payload['format'] ?? null;
+        $this->format = is_string($format) ? FeedFormat::tryFrom($format) : null;
+        $this->formatVersion = isset($payload['format_version']) && is_string($payload['format_version'])
+            ? $payload['format_version']
+            : null;
     }
 
-    /**
-     * Write the cache atomically: payload goes to a temporary file which is
-     * then renamed over the target.
-     */
     private function writeCache(string $cacheFile): void
     {
         $payload = json_encode(
-            ['data' => $this->data, 'raw' => $this->rawData],
+            [
+                'data' => $this->data,
+                'raw' => $this->rawData,
+                'format' => $this->format?->value,
+                'format_version' => $this->formatVersion,
+                'validators' => $this->validators,
+                'fetched_at' => $this->fetchedAt,
+            ],
             JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
         );
 
@@ -599,8 +619,6 @@ final class Parser
 
             throw new CacheException(sprintf('Unable to move cache file into place at "%s".', $cacheFile));
         }
-
-        $this->cacheAge = 0;
     }
 
     private function section(string $name): array|object|null
@@ -609,7 +627,7 @@ final class Parser
             return null;
         }
 
-        return $this->fetchMode === self::FETCH_ASSOC ? $this->data[$name] : (object) $this->data[$name];
+        return $this->fetchMode === FetchMode::Assoc ? $this->data[$name] : (object) $this->data[$name];
     }
 
     private function items(): array|object|null
@@ -618,7 +636,7 @@ final class Parser
             return null;
         }
 
-        if ($this->fetchMode === self::FETCH_ASSOC) {
+        if ($this->fetchMode === FetchMode::Assoc) {
             return $this->data['items'];
         }
 
@@ -628,8 +646,8 @@ final class Parser
         );
     }
 
-    private function convertItem(array $item): array|object
+    private function convert(array $item): array|object
     {
-        return $this->fetchMode === self::FETCH_ASSOC ? $item : (object) $item;
+        return $this->fetchMode === FetchMode::Assoc ? $item : (object) $item;
     }
 }

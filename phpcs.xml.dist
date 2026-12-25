@@ -1,8 +1,24 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <ruleset name="onyx-rss">
     <description>PSR-12 coding style for onyx-rss.</description>
+
     <file>src</file>
     <file>tests</file>
     <arg name="colors"/>
-    <rule ref="PSR12"/>
+
+    <rule ref="PSR12">
+        <exclude-pattern>src/Parser.php</exclude-pattern>
+    </rule>
+
+    <!--
+        phpcs 4.0 does not yet parse PHP 8.4 property hooks and asymmetric
+        visibility correctly; run the remaining sniffs on Parser.php without
+        the three that produce false positives there.
+    -->
+    <rule ref="PSR12">
+        <include-pattern>src/Parser.php</include-pattern>
+        <exclude name="PSR2.Classes.PropertyDeclaration"/>
+        <exclude name="PSR2.Methods.FunctionCallSignature"/>
+        <exclude name="Generic.WhiteSpace.ScopeIndent"/>
+    </rule>
 </ruleset>

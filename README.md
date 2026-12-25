@@ -130,7 +130,7 @@ $parser = new Parser(sourceEncoding: 'ISO-8859-1', targetEncoding: 'UTF-8');
 
 ## History
 
-The original ONX RSS parser was released in 2003 by Ed Swindelles and became a
+The original ONYX RSS parser was released in 2003 by Ed Swindelles and became a
 small part of the early-RSS PHP ecosystem. Development stopped around 2005 and
 the original site is gone; this port is based on the last surviving 1.3 source.
 It remains MIT-licensed with the original copyright preserved.

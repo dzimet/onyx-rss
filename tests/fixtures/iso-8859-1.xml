@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<rss version="2.0">
+  <channel>
+    <title>Grüße aus Köln</title>
+    <link>https://example.de/</link>
+    <description>Ein Test</description>
+    <item><title>Erster Eintrag</title><link>https://example.de/1</link></item>
+  </channel>
+</rss>

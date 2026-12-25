@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>Test Feed</title>
+    <link>https://example.com/</link>
+    <description>A feed used for parser tests</description>
+    <language>en-us</language>
+    <atom:link href="https://example.com/feed.xml" rel="self"/>
+    <image>
+      <title>Test Image</title>
+      <url>https://example.com/logo.png</url>
+      <link>https://example.com/</link>
+    </image>
+    <item>
+      <title>First post</title>
+      <link>https://example.com/first</link>
+      <description><![CDATA[<p>Hello <b>world</b></p>]]></description>
+      <pubDate>Mon, 01 Jan 2024 12:00:00 GMT</pubDate>
+      <guid isPermaLink="true">https://example.com/first</guid>
+      <category>news</category>
+    </item>
+    <item>
+      <title>Second post</title>
+      <link>https://example.com/second</link>
+      <description>Plain description</description>
+      <pubDate>Tue, 02 Jan 2024 12:00:00 GMT</pubDate>
+      <guid>tag:example.com,2024:second</guid>
+    </item>
+    <item>
+      <title>Third post</title>
+      <link>https://example.com/third</link>
+      <description>Third plain description</description>
+    </item>
+    <textInput>
+      <title>Search</title>
+      <description>Search this site</description>
+      <name>q</name>
+      <link>https://example.com/search</link>
+    </textInput>
+    <managingEditor>editor@example.com (The Editor)</managingEditor>
+    <generator>TestGen 1.0</generator>
+  </channel>
+</rss>
